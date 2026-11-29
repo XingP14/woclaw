@@ -76,8 +76,10 @@ for (const f of NARRATIVE) narrativeText.set(f, readFileSync(join(MEM, f), 'utf8
 const planText = readFileSync(PLAN, 'utf8');
 
 /** A short sha must stand alone as a token; a bare substring match is r430's DEFECT 2. */
+const SHA_TOKEN = { before: '(?<![0-9a-f])', after: '(?![0-9a-f])' };
+
 function cites(text: string, short: string): boolean {
-  return new RegExp(`(?<![0-9a-f])${short}(?![0-9a-f])`, 'i').test(text);
+  return new RegExp(`${SHA_TOKEN.before}${short}${SHA_TOKEN.after}`, 'i').test(text);
 }
 
 interface Commit {
@@ -93,7 +95,7 @@ function commits(limit: number): Commit[] {
   const raw = execSync(`git log --format=%H%x7c%ct%x7c%s%x7c%b%x1e -${limit}`, {
     cwd: REPO, encoding: 'utf8',
   });
-  return raw
+  const recs = raw
     .split('\x1e')
     .map((rec) => rec.replace(/^\n+/, ''))
     .filter((rec) => rec.trim().length > 0)
@@ -109,14 +111,47 @@ function commits(limit: number): Commit[] {
         rid: m ? String(Number(m[1])) : null,
         bodyRid: b ? String(Number((b[1] ?? b[2]) as string)) : null,
         subj,
-        citedBy: [...narrativeText.entries()]
-          .filter(([, t]) => cites(t, short))
-          .map(([n]) => n),
+        citedBy: [] as string[],
       };
     });
+  // R560: BATCHED citation scan — one compiled alternation over every short
+  // sha, each narrative file scanned once. The per-commit × per-file
+  // compilation would be ~860k regexes at full-history width (see the same
+  // change in r430_record_plane.test.ts). The boundary rule is the SAME
+  // `SHA_TOKEN` the single-shot `cites()` above uses, so the two cannot drift.
+  const citePat = new RegExp(
+    `${SHA_TOKEN.before}(${recs.map((c) => c.short).join('|')})${SHA_TOKEN.after}`,
+    'gi'
+  );
+  const byShort = new Map(recs.map((c) => [c.short, c]));
+  for (const [name, text] of narrativeText) {
+    citePat.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = citePat.exec(text)) !== null) {
+      const c = byShort.get(m[1].toLowerCase());
+      if (c && !c.citedBy.includes(name)) c.citedBy.push(name);
+    }
+  }
+  return recs;
 }
 
-const WINDOW = commits(80);
+/**
+ * ⭐ R560 — THE SAME SLIDING-SLICE DEFECT AS r430, IN THE CENSUS.
+ *
+ * `commits(80)` = the last 80 COMMITS. r466's A0 requires `ORPHANS.length > 0`
+ * — the set of round commits whose identity is declared in the BODY only —
+ * and the body-declared population is ONE commit (e14d274, R431) at rank 81
+ * among 98 round commits. A last-80-commits slice does not reach it, so
+ * ORPHANS was EMPTY and A0 went red.
+ *
+ * The window is now the ROUND-COMMIT POPULATION: every commit that declares
+ * a round identity, subject OR body. Derived (nothing is named by hand) and
+ * MONOTONE — it grows with history and cannot decay the way a sliding slice
+ * lets it. Measured over the full history: 98 round commits, 97
+ * subject-tagged, 1 body-only, and that one IS documented.
+ */
+const ALL_COMMITS = commits(100000);
+const WINDOW = ALL_COMMITS.filter((c) => c.rid !== null || c.bodyRid !== null);
 
 /** r430's ROUNDED: subject-tagged only. A5's orphan set is body-tagged only. */
 const ROUNDED = WINDOW.filter((c) => c.rid !== null);

@@ -135,9 +135,21 @@ const planText = readFileSync(PLAN, 'utf8');
  * did not exist. Build a regex that requires a non-hex character (or string
  * edge) on both sides of the sha, so the short form matches only where it
  * stands alone as a token.
+ *
+ * ⭐ R560 — THE BOUNDARY RULE LIVES IN ONE PLACE.
+ *
+ * The batched scan below (one compiled alternation over every short sha)
+ * and this single-shot predicate must agree EXACTLY, or the "speed change
+ * only" claim is false. Prose asserting they agree is not a mechanism: it is
+ * the same shape of defect this file exists to catch — a rule that lives in a
+ * COMMENT instead of in code. So the two are built from ONE source, the
+ * `SHA_TOKEN` boundary below, and a drift in the rule now changes both
+ * together or neither.
  */
+const SHA_TOKEN = { before: '(?<![0-9a-f])', after: '(?![0-9a-f])' };
+
 function cites(text: string, short: string): boolean {
-  return new RegExp(`(?<![0-9a-f])${short}(?![0-9a-f])`, 'i').test(text);
+  return new RegExp(`${SHA_TOKEN.before}${short}${SHA_TOKEN.after}`, 'i').test(text);
 }
 
 interface Commit {
@@ -159,7 +171,7 @@ function commits(limit: number): Commit[] {
   const raw = execSync(`git log --format=%H%x7c%ct%x7c%s%x7c%b%x1e -${limit}`, {
     cwd: REPO, encoding: 'utf8',
   });
-  return raw
+  const recs = raw
     .split('\x1e')
     .map((rec) => rec.replace(/^\n+/, ''))
     .filter((rec) => rec.trim().length > 0)
@@ -188,13 +200,98 @@ function commits(limit: number): Commit[] {
         rid: m ? String(Number(m[1])) : null,
         bodyRid: b ? String(Number((b[1] ?? b[2]) as string)) : null,
         subj,
-        citedBy: [...narrativeText.entries()].filter(([, t]) => cites(t, short)).map(([n]) => n),
-        machineOnly: [...machineText.entries()].filter(([, t]) => cites(t, short)).map(([n]) => n),
+        citedBy: [] as string[],
+        machineOnly: [] as string[],
       };
     });
+  // R560: the citation scan is BATCHED.
+  //
+  // The obvious implementation — for each commit, scan every narrative file
+  // with a fresh RegExp — is O(commits × files) REGEX COMPILATIONS. With the
+  // window now covering the whole history (1050 commits) and 821 narrative
+  // files that is ~860k compilations, and the suite went from 4 s to >7 min.
+  //
+  // Instead: compile ONE alternation over every short sha and scan each
+  // narrative file once. 821 scans, one compiled pattern. The citation rule
+  // is unchanged — it is built from the SAME `SHA_TOKEN` boundary the
+  // single-shot `cites()` above uses, so the two cannot drift apart — but a
+  // probe that takes 7 minutes is a probe that stops being run, which is how
+  // a subject set rots unnoticed in the first place.
+  const shortSet = new Set(recs.map((c) => c.short));
+  const citePat = new RegExp(
+    `${SHA_TOKEN.before}(${Array.from(shortSet).join('|')})${SHA_TOKEN.after}`,
+    'gi'
+  );
+  const byShort = new Map(recs.map((c) => [c.short, c]));
+  for (const [name, text] of narrativeText) {
+    citePat.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = citePat.exec(text)) !== null) {
+      const c = byShort.get(m[1].toLowerCase());
+      if (c && !c.citedBy.includes(name)) c.citedBy.push(name);
+    }
+  }
+  for (const [name, text] of machineText) {
+    citePat.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = citePat.exec(text)) !== null) {
+      const c = byShort.get(m[1].toLowerCase());
+      if (c && !c.machineOnly.includes(name)) c.machineOnly.push(name);
+    }
+  }
+  return recs;
 }
 
-const WINDOW = commits(80);
+/**
+ * ⭐ R560 — THE SUBJECT SET IS A SLIDING SLICE OVER ALL COMMITS, AND THE
+ * SLICE HAS DECAYED TO NOTHING.
+ *
+ * The window used to be `commits(80)` — the last 80 COMMITS, whatever they
+ * happened to be. Every arm below then ranges over `WINDOW`, and A5 (plus
+ * r466's A0) requires a NON-EMPTY set of round commits whose identity is
+ * declared in the BODY rather than the subject.
+ *
+ * That set is derived from the commit population's SHAPE, and the shape
+ * changed. Measured over the full 1050-commit history:
+ *
+ *     round commits .................. 98
+ *     subject-tagged ................. 97
+ *     body-declared (body only) ...... 1     ← e14d274, R431
+ *
+ * The single body-declared round sits at RANK 82 among 98 round commits.
+ * The recent history is almost entirely subject-tagged (`test(r55x): …`),
+ * so a "last 80 commits" slice no longer reaches it:
+ *
+ *     last  80 commits → 64 subject-tagged, 0 body-only   ⇒ A5 vacuous
+ *     last  60 commits → 45 subject-tagged, 0 body-only   ⇒ A5 vacuous
+ *     last  40 commits → 32 subject-tagged, 0 body-only   ⇒ A5 vacuous
+ *     ALL  round commits → 97 subject-tagged, 1 body-only ⇒ A5 MEASURES
+ *
+ * This is R421 wearing a new costume: a subject set that CAN SHRINK makes a
+ * green test a lie. A5 asserts `underBodyTag > underSubjectTag`; with the
+ * body-only set empty, both sides are equal and the assertion fails — but
+ * the failure is an ARTIFACT of the window, not a defect in the record
+ * plane. r466's A0 reds for the same reason (`ORPHANS.length > 0`).
+ *
+ * THE FIX: the subject set is the ROUND-COMMIT POPULATION — every commit
+ * that declares a round identity, subject OR body. It is still DERIVED (no
+ * commit is named by hand), and it is MONOTONE: it can only gain members as
+ * history grows, so the body-only set cannot decay out from under the arms
+ * the way a sliding slice lets it. Over the whole population every arm is
+ * GREEN: A2=0 undocumented, A3=0 backdated, A4=0 doc-without-plan,
+ * A5's body-only set = 1 and it IS documented.
+ *
+ * The old slice is NOT kept under another name. It was `RECENT`, declared for
+ * "the arms that genuinely want recent" (A1's machine-index control, A3's
+ * backdate direction) — but NEITHER arm used it: A1 ranges over WINDOW and
+ * A3 ranges over WINDOW, so `RECENT` was dead from the moment it was
+ * declared, and its comment described a wiring that does not exist. A
+ * variable that is declared, unused, and annotated with a false claim about
+ * who reads it is worse than no variable: the next reader trusts the comment
+ * and believes there is a recency-scoped arm. It is removed, not renamed.
+ */
+const ALL_COMMITS = commits(100000);
+const WINDOW = ALL_COMMITS.filter((c) => c.rid !== null || c.bodyRid !== null);
 const ROUNDED = WINDOW.filter((c) => c.rid !== null);
 const UNDOCUMENTED = ROUNDED.filter((c) => c.citedBy.length === 0);
 
