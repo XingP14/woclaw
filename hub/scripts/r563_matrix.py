@@ -11,7 +11,19 @@ Discipline:
 """
 import hashlib, re, subprocess, sys, pathlib
 
-ROOT = pathlib.Path('/root/.hermes/workspace/woclaw/hub')
+# R564: the path was HARDCODED to one checkout (the R511/R513 family that
+# R559-7 fixed in r498b/r501/r502 by deriving from `__file__`). A driver that
+# names one absolute path cannot tell "the tree under test" from "the tree I
+# happened to write this in", so a copy run anywhere else silently mutates the
+# WRONG tree. Derive it, and assert the marker that proves we resolved a hub.
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+assert (ROOT / 'package.json').exists() and (ROOT / 'src').is_dir(), \
+    f'R563-MARKER: {ROOT} is not a hub checkout'
+# R514: the TREE decides the runner. `npx vitest` downloads another major when
+# the network is up, so a verdict could come from a runner this tree never
+# pinned. Resolve the binary this checkout actually installed.
+VITEST = str(ROOT / 'node_modules' / '.bin' / 'vitest')
+assert pathlib.Path(VITEST).exists(), f'R563-MARKER: no local vitest at {VITEST}'
 OWNED = ['src/ws_server.ts']
 BASE = {p: (ROOT / p).read_bytes() for p in OWNED}
 MD5_BASE = {p: hashlib.md5(b).hexdigest() for p, b in BASE.items()}
@@ -49,7 +61,7 @@ SUMMARY = re.compile(r'Tests\s+(\d+)\s+passed|Tests\s+no tests|Tests\s+(\d+)\s+f
 
 
 def run():
-    p = subprocess.run(['npx', 'vitest', 'run', SUITE],
+    p = subprocess.run([VITEST, 'run', SUITE],
                        cwd=ROOT, capture_output=True, text=True, timeout=600)
     out = p.stdout + p.stderr
     # R482-10(2), re-measured during R563: the first draft used a bare
