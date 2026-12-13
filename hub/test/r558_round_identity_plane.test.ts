@@ -129,7 +129,7 @@ const HUB_SRC = join(REPO, 'hub', 'src');
  * carries.
  *
  * ⇒ The arms are SPLIT into two classes:
- *   - TREE arms (0, 1, 1b, 1c, 1d, 4, 4b, 6, 7–12): measure THIS repo ⇒
+ *   - TREE arms (0, 1-c, 1c, 4, 4b, 6, 7–12): measure THIS repo ⇒
  *     always run. These are the load-bearing arms.
  *   - NARRATIVE arms (2, 2b, 3, 5): measure files outside the repo ⇒ run
  *     only when the workspace is present; otherwise they report that the
@@ -137,7 +137,33 @@ const HUB_SRC = join(REPO, 'hub', 'src');
  *
  * The CI-visible claim is therefore the tree-side one; the narrative-side
  * claim is verified on the agent's machine, where the workspace exists.
+ *
+ * ⚠️ R558-F1 (measured 2026-12-14, fixed same tick) — `refs/stash` is a
+ * THIRD non-observable subject, and it is a REF, not a tree object. This is
+ * the trap the classification above missed: `refs/stash` is a LOCAL ref that
+ * `git clone` / `git push` NEVER transfer, so a fresh checkout has ZERO
+ * stashes (`git stash list | wc -l` → 0, `rev-parse refs/stash` → absent —
+ * both MEASURED in a `--depth 1` clone of this repo). Arms 1/1b/1d derive
+ * their subject sets by walking `git stash list`, so in CI every count was a
+ * TRUE statement about a FALSE (empty) set:
+ *
+ *     CI: expected [] to include 'hub/test/r532_rest_parameter_layer.te…'
+ *         expected 0 to be greater than or equal to 13
+ *         expected 0 to be greater than or equal to 2
+ *
+ * ⇒ CI job `Hub` was RED on EVERY push from 0c6b980 (2026-11-27) onward —
+ *   17 days, 8 commits, unnoticed because the tick ran the suite on the
+ *   agent's machine where the stashes DO exist. The generalisation (R557-P1
+ *   / R557-P2): **a subject set derived from a ref that the transport does
+ *   not carry is empty at the destination, and an empty set makes every
+ *   count assertion vacuous, not false.** Derive from `HEAD` (transferred)
+ *   or declare the subject non-observable (as here) — never assert a
+ *   positive count over a set the host may not have.
  */
+function stashObservable(): boolean {
+  return gitQuiet('rev-parse', '--verify', '--quiet', 'refs/stash').trim() !== '';
+}
+
 function workspaceFile(...parts: string[]): string | null {
   const p = resolve(WORKSPACE, ...parts);
   return existsSync(p) ? p : null;
@@ -344,7 +370,7 @@ describe('R558 — the ROUND-IDENTITY plane', () => {
   it('1. HEADLINE — the woclaw R532 suite is NOT at HEAD, and has 0 commits on ANY ref', () => {
     const orphan = 'hub/test/r532_rest_parameter_layer.test.ts';
 
-    // (a) absent at HEAD
+    // (a) absent at HEAD — the part CI can ALWAYS see
     expect(headFiles()).not.toContain(orphan);
     expect(existsSync(join(REPO, orphan))).toBe(false);
 
@@ -352,15 +378,40 @@ describe('R558 — the ROUND-IDENTITY plane', () => {
     expect(commitCountFor(orphan)).toBe(0);
 
     // (c) but it EXISTS — in exactly one place: a stash's untracked component.
-    const stashOnly = stashUntrackedFiles();
-    expect(stashOnly).toContain(orphan);
+    //
+    // ⚠️ R558-F1: `refs/stash` is a LOCAL ref. A CI checkout has NO stashes,
+    // so this half of the claim is NOT OBSERVABLE there (see
+    // `stashObservable` above). (a)+(b) still run — the CI-visible claim is
+    // "absent at HEAD AND 0 commits", which is the load-bearing half.
+    if (stashObservable()) {
+      const stashOnly = stashUntrackedFiles();
+      expect(stashOnly).toContain(orphan);
+    }
 
     // ⇒ "not at HEAD" is not "never happened". The artefact exists; the
     // repository is not where it is.
   });
 
   it('1b. CONTROL — the orphans are not a one-off: 13 suite files share the shape', () => {
+    // ⚠️ R558-F1: the whole subject set is derived from `refs/stash`, a LOCAL
+    // ref that no clone carries. In CI there are 0 stashes ⇒ 0 orphans, and
+    // `expect(0).toBeGreaterThanOrEqual(13)` reads as a suite defect when it
+    // is really "the subject is not on this host".
+    //
+    // But a bare `return` would be a VACUOUS PASS — the exact shape this
+    // suite exists to condemn (R557-P2). So the arm is SPLIT into the claim
+    // each environment can actually make:
+    if (!stashObservable()) {
+      // CI / any fresh clone: the derivation must be TOTAL (no crash, no
+      // phantom rows) and must find nothing, because there is nothing.
+      expect(stashUntrackedFiles()).toEqual([]);
+      expect(stashShowFiles()).toEqual([]);
+      expect(orphanedSuites()).toEqual([]);
+      return;
+    }
+
     const orphans = orphanedSuites();
+
     // MEASURED: 15 orphan suites (13 of which encode a round ID; two are
     // `r518c_…` / `probe_r532e_tmp` style names that do NOT match the
     // `rNNN_` shape). The floor is 13 because the round-ID-shaped subset is
@@ -397,6 +448,21 @@ describe('R558 — the ROUND-IDENTITY plane', () => {
     // set would shrink and every count would become a true statement about
     // a false set — R557-P1 / R557-P2. So both are derived, the relation
     // is asserted, and the difference is characterised rather than ignored.
+    // ⚠️ R558-F1: both derivations walk `refs/stash`. A CI checkout has no
+    // stash ref at all, so `stashes.length` is legitimately 0 and EVERY
+    // assertion below would be a true statement about an empty set — the
+    // R557-P2 shape (a count bound to a subject set the host does not have).
+    // What IS observable in CI is the stronger structural claim: with no
+    // stashes both derivations must be the EMPTY SET and must agree.
+    if (!stashObservable()) {
+      expect(stashUntrackedFiles()).toEqual([]);
+      expect(stashShowFiles()).toEqual([]);
+      // (a) ⊆ (b) degenerates to ∅ ⊆ ∅ — assert it rather than assume it.
+      expect(new Set(stashUntrackedFiles()).size).toBe(0);
+      expect(new Set(stashShowFiles()).size).toBe(0);
+      return;
+    }
+
     const stashes = gitQuiet('stash', 'list', '--format=%gd').split('\n').filter(Boolean);
     expect(stashes.length).toBeGreaterThanOrEqual(2);
 
