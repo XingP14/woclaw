@@ -191,6 +191,51 @@ function importsProdReceiver(body: string): boolean {
   return /from\s+'\.\.\/src\/ws_server\.js'/.test(body);
 }
 
+/**
+ * What counts as a MENTION of a dispatch frame.
+ *
+ * A mentioned frame is one the suite could actually put on the wire, so the
+ * literal has to appear in a FRAME-TYPE POSITION — the shape a frame type is
+ * written in:
+ *
+ *     { type: 'x' }             object literal (TS)
+ *     {"type":"x"}              object literal (JSON string)
+ *     m.type === 'x'            comparison against a .type
+ *     expect(f.type).toBe('x')  assertion on a .type
+ *     'x' === m.type            reversed comparison
+ *
+ * A quoted literal ANYWHERE is not a mention. R568 measured the difference:
+ * its persistence suite asserts a SQLite TABLE NAME —
+ *
+ *     expect(tables).not.toContain('topic_members');
+ *
+ * — and the old "any quoted literal" predicate counted that suite as a suite
+ * that mentions the `topic_members` WS frame. F1b then reported the frame as
+ * mentioned (`['r568_private_topic_durability.test.ts']`) and F1c's zero-set
+ * lost its member, so GitHub CI job `Hub` went RED on 2deeef8 (the first push
+ * after r568 landed). The census was measuring the wrong subject: a table-name
+ * assertion is a statement about sqlite_master, not about the receiver.
+ *
+ * Tightening it also surfaces a THIRD hole the loose predicate hid:
+ * `memory_read` was only ever "mentioned" by a candidate-name list in r452
+ * (`'sandbox_exit', 'memory_write', 'memory_read', …` — agent stream event
+ * names, never a frame). Under the frame-position rule it joins the
+ * zero-mention set, which F1c now records explicitly.
+ */
+function mentionsFrame(body: string, v: string): boolean {
+  const e = v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const quoted = `['"]${e}['"]`;
+  return new RegExp(
+    [
+      `\\btype\\s*:\\s*${quoted}`,                                            // type: 'x'
+      `"type"\\s*:\\s*"${e}"`,                                                // {"type":"x"}
+      `\\btype\\s*[!=]==?\\s*${quoted}`,                                      // type === 'x'
+      `\\.type\\s*\\)\\s*\\.(?:toBe|toEqual|toStrictEqual)\\(\\s*${quoted}`,  // expect(f.type).toBe('x')
+      `${quoted}\\s*[!=]==?\\s*(?:[A-Za-z_$][\\w$]*\\.)?type\\b`,             // 'x' === m.type
+    ].join('|'),
+  ).test(body);
+}
+
 interface CensusRow {
   vocab: string;
   mentions: number;
@@ -220,11 +265,12 @@ function census(): CensusRow[] {
     const endToEndSuites: string[] = [];
     for (const p of files) {
       const body = readFileSync(p, 'utf8');
-      // A mention means the frame type appears as a QUOTED LITERAL — the
-      // way a frame type is actually written on the wire. R556's first
-      // draft matched bare word boundaries and produced a false positive
-      // on `publish-stream` (the hyphen breaks \b after the hyphen).
-      if (!body.includes(`'${v}'`) && !body.includes(`"${v}"`)) continue;
+      // A mention means the frame type appears in a FRAME-TYPE POSITION —
+      // see mentionsFrame() above for why a bare quoted literal is not one
+      // (r568's `not.toContain('topic_members')` is a SQLite TABLE NAME).
+      // R556's first draft matched bare word boundaries and produced a false
+      // positive on `publish-stream` (the hyphen breaks \b after the hyphen).
+      if (!mentionsFrame(body, v)) continue;
       mentioningSuites.push(p.split('/').pop()!);
       if (importsProdReceiver(body)) endToEndSuites.push(p.split('/').pop()!);
     }
@@ -371,10 +417,27 @@ describe('R556 F1: two dispatch frames are mentioned by NO suite in the whole tr
     const rows = census();
     const covered = rows.filter((r) => r.endToEnd > 0).map((r) => r.vocab);
     expect(covered.length).toBeGreaterThan(5);
-    // And every frame other than the two roster frames has at least one
-    // mention — the two are the ONLY holes.
+    // And three frames have no mention in frame position at all. Two are the
+    // R556 roster frames; the third is `memory_read`, which the LOOSE
+    // predicate had been hiding behind a candidate-name list in r452
+    // ('sandbox_exit', 'memory_write', 'memory_read', … — agent stream event
+    // names, never a frame). It is recorded here as a measured hole, not
+    // claimed as part of the R556 finding.
     const zeroMention = rows.filter((r) => r.mentions === 0).map((r) => r.vocab).sort();
-    expect(zeroMention).toEqual(['topic_members', 'topics_list']);
+    expect(zeroMention).toEqual(['memory_read', 'topic_members', 'topics_list']);
+  });
+
+  // ── arm F1e: DISCRIMINATOR — a quoted literal outside frame position is
+  //    NOT a mention (the r568 regression that turned CI job `Hub` red).
+  it('(F1e) DISCRIMINATOR — a SQLite table-name assertion does not count as a frame mention', () => {
+    // The exact shape r568 uses: a table-name string, never a frame type.
+    const tableNameAssertion = "expect(tables).not.toContain('topic_members');";
+    expect(mentionsFrame(tableNameAssertion, 'topic_members')).toBe(false);
+    // The frame-position shapes DO count — the control that keeps the
+    // predicate from being a blanket "false".
+    expect(mentionsFrame("{ type: 'topic_members', topic }", 'topic_members')).toBe(true);
+    expect(mentionsFrame('m.type === \'topic_members\'', 'topic_members')).toBe(true);
+    expect(mentionsFrame('expect(f.type).toBe(\'topic_members\')', 'topic_members')).toBe(true);
   });
 
   // ── arm F1d: CONTROL — both roster frames are LIVE dispatch cases ───
